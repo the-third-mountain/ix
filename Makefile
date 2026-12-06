@@ -3,6 +3,7 @@ SHELL := $(shell command -v bash)
 
 CODEX ?= $(shell command -v codex)
 TOYBOX ?=
+BWRAP ?=
 SUDO ?= $(if $(filter 0,$(shell id -u)),,sudo)
 CHROOT_COMMAND ?= /bin/sh
 CA_CERTS ?= /etc/ssl/certs/ca-certificates.crt
@@ -27,36 +28,48 @@ all:
 	fi
 	mnt/bin/toybox sh -c 'exit 0'
 	ln -sfn toybox mnt/bin/sh
-	# Keep the loader that matches Codex's libc ABI.
-	@src="$(CODEX)"; \
-	if [[ ! -f "$$src" || ! -x "$$src" ]]; then echo 'Set CODEX to the Codex executable.' >&2; exit 1; fi; \
-	interp=$$(LC_ALL=C readelf -lW "$$src" | sed -n 's/.*Requesting program interpreter: \(.*\)]/\1/p'); \
-	case "$$interp" in \
-		'') LC_ALL=C ldd "$$src" 2>&1 || true ;; \
-		*/ld-musl-*.so.1) deps=$$(LC_ALL=C "$$interp" --list "$$src") ;; \
-		*) deps=$$(LC_ALL=C ldd "$$src") ;; \
-	esac; \
-	stage=$$(mktemp mnt/bin/.codex.XXXXXX); \
-	trap 'unlink "$$stage"' EXIT; \
-	cp -Lv --preserve=mode "$$src" "$$stage"; \
-	if [[ -n "$$interp" ]]; then \
-		printf '%s\n' "$$deps"; \
-		if grep -Eq '=>[[:space:]]+not found' <<< "$$deps"; then exit 1; fi; \
-		while read -r name arrow resolved; do \
-			path="$${resolved% (*}"; \
-			lib="mnt/lib/$$name"; \
-			cp -Lv --remove-destination "$$path" "$$lib"; \
-			if [[ -n $$(patchelf --print-rpath "$$lib") ]]; then \
-				chmod u+w "$$lib"; \
-				patchelf --set-rpath /lib "$$lib"; \
-			fi; \
-		done < <(grep -E '^[[:space:]]*[^/[:space:]][^[:space:]]*[[:space:]]+=>[[:space:]]+/' <<< "$$deps"); \
-		cp -Lv --remove-destination "$$interp" "mnt/lib/$${interp##*/}"; \
-		chmod u+w "$$stage"; \
-		patchelf --set-interpreter "/lib/$${interp##*/}" --force-rpath --set-rpath /lib "$$stage"; \
+	@install_elf() { \
+		local src="$$1" dst="$$2" libdir="$$3" interp deps name arrow resolved lib; \
+		if [[ ! -f "$$src" || ! -x "$$src" ]]; then printf 'Executable missing: %s\n' "$$src" >&2; exit 1; fi; \
+		interp=$$(LC_ALL=C readelf -lW "$$src" | sed -n 's/.*Requesting program interpreter: \(.*\)]/\1/p'); \
+		case "$$interp" in \
+			'') LC_ALL=C ldd "$$src" 2>&1 || true ;; \
+			*/ld-musl-*.so.1) deps=$$(LC_ALL=C "$$interp" --list "$$src") ;; \
+			*) deps=$$(LC_ALL=C ldd "$$src") ;; \
+		esac; \
+		stage=$$(mktemp "mnt$$dst.XXXXXX"); \
+		trap 'unlink "$$stage"' EXIT; \
+		cp -Lv --preserve=mode "$$src" "$$stage"; \
+		chmod a-s "$$stage"; \
+		if [[ -n "$$interp" ]]; then \
+			mkdir -p "mnt$$libdir"; \
+			printf '%s\n' "$$deps"; \
+			if grep -Eq '=>[[:space:]]+not found' <<< "$$deps"; then exit 1; fi; \
+			while read -r name arrow resolved; do \
+				lib="mnt$$libdir/$$name"; \
+				cp -Lv --remove-destination "$${resolved% (*}" "$$lib"; \
+				if [[ -n $$(patchelf --print-rpath "$$lib") ]]; then \
+					chmod u+w "$$lib"; \
+					patchelf --set-rpath "$$libdir" "$$lib"; \
+				fi; \
+			done < <(grep -E '^[[:space:]]*[^/[:space:]][^[:space:]]*[[:space:]]+=>[[:space:]]+/' <<< "$$deps"); \
+			cp -Lv --remove-destination "$$interp" "mnt$$libdir/$${interp##*/}"; \
+			chmod u+w "$$stage"; \
+			patchelf --set-interpreter "$$libdir/$${interp##*/}" --force-rpath --set-rpath "$$libdir" "$$stage"; \
+		fi; \
+		mv -fT "$$stage" "mnt$$dst"; \
+		trap - EXIT; \
+	}; \
+	install_elf "$(CODEX)" /bin/codex /lib; \
+	bwrap="$(BWRAP)"; \
+	if [[ -z "$$bwrap" ]]; then \
+		bundled="$$(dirname "$$(readlink -f "$(CODEX)")")/codex-resources/bwrap"; \
+		if [[ -x "$$bundled" ]]; then bwrap="$$bundled"; else bwrap=$$(command -v bwrap || true); fi; \
 	fi; \
-	mv -fT "$$stage" mnt/bin/codex; \
-	trap - EXIT
+	if [[ -n "$$bwrap" ]]; then \
+		mkdir -p mnt/bin/codex-resources; \
+		install_elf "$$bwrap" /bin/codex-resources/bwrap /lib/bwrap; \
+	fi
 	cp -Lv --remove-destination /etc/{resolv.conf,hosts} mnt/etc/
 	cp -Lv --remove-destination "$(CA_CERTS)" mnt/etc/ca-certificates.crt
 	@auth="$${CODEX_HOME:-$$HOME/.codex}/auth.json"; \
@@ -65,12 +78,22 @@ all:
 		install -m 600 "$$auth" mnt/home/.codex/auth.json; \
 	fi
 
-# Codex resolves its own executable through /proc/self/exe.
+# Switch the namespace root so Bubblewrap can create its own user namespace.
 chroot: all
 	mkdir -pv mnt/{dev,proc}
-	[[ -c mnt/dev/null ]] || $(SUDO) mknod -m 666 mnt/dev/null c 1 3
+	@for device in null:3 zero:5 full:7 random:8 urandom:9; do \
+		path="mnt/dev/$${device%:*}"; \
+		[[ -c "$$path" ]] || $(SUDO) mknod -m 666 "$$path" c 1 "$${device#*:}"; \
+	done
 	[[ -c mnt/dev/tty ]] || $(SUDO) mknod -m 666 mnt/dev/tty c 5 0
-	$(SUDO) $(if $(SUDO),--preserve-env=$(AUTH_ENV)) unshare --mount --pid --fork --mount-proc="$$PWD/mnt/proc" -- \
-		chroot --userspec="+$$(id -u):+$$(id -g)" mnt \
-		/bin/toybox env HOME=/home CODEX_HOME=/home/.codex PATH=/bin SHELL=/bin/sh \
-		SSL_CERT_FILE=/etc/ca-certificates.crt $(CHROOT_COMMAND)
+	@printf 'ix:x:%s:%s::/home:/bin/sh\n' "$$(id -u)" "$$(id -g)" > mnt/etc/passwd
+	@printf 'ix:x:%s:\n' "$$(id -g)" > mnt/etc/group
+	$(SUDO) $(if $(SUDO),--preserve-env=$(AUTH_ENV)) unshare --mount --pid --fork -- sh -eu -c '\
+		mount --bind mnt mnt; \
+		mount -t proc proc mnt/proc; \
+		cd mnt; \
+		pivot_root . .; \
+		cd /; \
+		/bin/toybox umount -l .; \
+		exec /bin/toybox su -p -s /bin/toybox ix env HOME=/home CODEX_HOME=/home/.codex \
+			PATH=/bin:/bin/codex-resources SHELL=/bin/sh SSL_CERT_FILE=/etc/ca-certificates.crt "$$@"' sh $(CHROOT_COMMAND)
